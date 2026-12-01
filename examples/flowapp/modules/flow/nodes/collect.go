@@ -7,10 +7,9 @@ import (
 
 	glowflow "github.com/zhiyunliu/glow-flow"
 	"github.com/zhiyunliu/glow-flow/constants/enums/relationtype"
-	"github.com/zhiyunliu/glow-flow/examples/flowapp/modules/flow/trace"
 )
 
-// CollectCall 收集流程结果
+// CollectCall 收集流程结果：节点的输出(即收到的消息)作为流程结果，由 /flow/run 从节点执行记录中读取
 const CollectCall = "example.collect"
 
 func init() {
@@ -19,14 +18,11 @@ func init() {
 	}
 }
 
-// collect 将消息数据作为流程结果记录到本次执行中并输出日志，消息原样传递
+// collect 输出流程结果日志，消息原样传递
 func collect(ctx glowflow.Context, msg *glowflow.Message) (glowflow.ExecuteResult, error) {
 	var data any
 	if msg != nil {
 		data = msg.Data
-	}
-	if rec := trace.FromContext(ctx); rec != nil {
-		rec.Collect(data)
 	}
 	raw, _ := json.Marshal(data)
 	glowflow.GetLogger(ctx).Infof("flow instance %s result: %s", ctx.GetInstanceID(), raw)

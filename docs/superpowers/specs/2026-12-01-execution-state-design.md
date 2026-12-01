@@ -204,6 +204,7 @@ xdb：
 - 每次节点执行增加两次同步写入。以本地 SQL Server 单次 MERGE 1~3ms 估算，20 个节点的流程增加约 40~120ms；循环 1000 次、循环体 3 个节点的流程约增加 6000 次写入。
 - 高频或大循环的流程可设置 `state_level=instance`(每个实例只写两次)或 `none`。
 - 实施后用 flowapp 的 4 个流程实测耗时，结果写入 examples/README。
+- 实测(Windows + Docker Desktop 中的 SQL Server)：单次写入约 6.5ms，高于上面的估算；其中约 4ms 为该环境提交事务刷日志的耗时(开启 `DELAYED_DURABILITY` 后约 2.6ms)。8 个节点执行的流程由 0ms 增加到约 110ms，21 个节点执行的流程增加约 320ms。
 
 ## 10. 测试与验证
 

@@ -63,6 +63,7 @@
 	},
 	"flowapp": {
 		"fulfill_chain": "order_fulfill",
-		"run_timeout": 30
+		"run_timeout": 30,
+		"state_db": "example"
 	}
 }

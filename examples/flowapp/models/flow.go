@@ -24,21 +24,24 @@ type ReloadResult struct {
 type RunResult struct {
 	ChainID    string       `json:"chain_id"`
 	InstanceID string       `json:"instance_id,omitempty"`
-	Error      string       `json:"error,omitempty"` // 节点返回 error 或 panic 时 dispatcher 中断执行的错误
+	Status     string       `json:"status,omitempty"` // 实例状态：completed/failed/canceled
+	Error      string       `json:"error,omitempty"`  // 节点返回 error 或 panic 时的首个错误
 	CostMs     int64        `json:"cost_ms"`
-	Results    []any        `json:"results"` // 流程中 example.collect 节点收集的结果
-	Trace      []TraceEvent `json:"trace"`   // 节点执行轨迹，按开始顺序排列
+	Results    []any        `json:"results"` // 流程中 example.collect 节点的输出
+	Trace      []TraceEvent `json:"trace"`   // 节点执行轨迹，按执行序号排列
 }
 
-// TraceEvent 单个节点的一次执行记录
+// TraceEvent 一次节点执行，来自引擎写入状态存储的节点执行记录
 type TraceEvent struct {
 	Seq       int64    `json:"seq"`
 	NodeID    string   `json:"node_id"`
 	NodeName  string   `json:"node_name"`
 	NodeType  string   `json:"node_type"`
-	LoopIndex *int     `json:"loop_index,omitempty"` // 在 for/while 循环体中执行时的迭代序号
-	Relation  string   `json:"relation,omitempty"`
-	Relations []string `json:"relations,omitempty"` // inclusive 节点同时走的多个分支
+	ParentSeq int64    `json:"parent_seq,omitempty"` // 由 for/while/groupaction 执行时调用方节点的 seq
+	CallIndex *int     `json:"call_index,omitempty"` // 第几次被调用方执行，在循环中即迭代序号
+	FromSeqs  []int64  `json:"from_seqs,omitempty"`  // 前驱执行的 seq；汇聚节点有多个
+	Status    string   `json:"status"`
+	Relations []string `json:"relations,omitempty"`
 	End       bool     `json:"end,omitempty"`
 	Output    any      `json:"output,omitempty"`
 	Error     string   `json:"error,omitempty"`

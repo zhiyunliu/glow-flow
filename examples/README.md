@@ -20,8 +20,7 @@ config/                     业务配置(配置文件 flowapp 节点)
 constants/                  响应码、错误子码
 models/                     请求参数、执行结果、执行轨迹
 modules/
-  flow/                     流程引擎：加载流程定义、执行流程、重新加载
-  flow/trace/               执行轨迹：节点注册表包装器 + 记录器(随 context 传递)
+  flow/                     流程引擎：加载流程定义、执行流程、重新加载，从状态存储读取执行轨迹
   flow/nodes/               自定义节点(example.collect)
   order/                    下单事件处理：执行履约流程
 services/                   HTTP/MQC 处理器与路由(services.go)
@@ -41,7 +40,7 @@ glowflow/                   流程定义(jsonfile 仓储读取工作目录下的
 | `device_alarm` 设备告警 | 数据校验 → 同时检测高温/高湿/低电量 → 汇总告警 → 钉钉通知并记录告警 | exprfilter、fork、inclusive、template、exprtransform、jstransform、join(数组模式)、dingtalk、xdb(exec)、custom |
 | `order_query` 订单查询 | 查询用户最近订单并汇总金额 | xdb(queryas)、exprtransform、template、custom |
 
-`custom` 节点使用 `flowapp/modules/flow/nodes` 中注册的 `example.collect`，将消息数据收集为流程结果。
+`custom` 节点使用 `flowapp/modules/flow/nodes` 中注册的 `example.collect`，其输出(即收到的消息)作为流程结果。
 
 ## 运行
 
@@ -50,7 +49,7 @@ glowflow/                   流程定义(jsonfile 仓储读取工作目录下的
 ```bash
 docker compose up -d   # 在 glow-flow 根目录执行
 
-# 初始化样例数据库 glowflow_example(可重复执行)
+# 初始化样例数据库 glowflow_example(可重复执行)：业务表及引擎执行状态表
 docker cp flowapp/docs/sql/glowflow.example.mssql.sql glow-flow-sqlserver:/tmp/glowflow_example_init.sql
 docker exec glow-flow-sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -i /tmp/glowflow_example_init.sql
 ```
@@ -75,11 +74,15 @@ curl -X POST http://127.0.0.1:18080/flow/run -H "Content-Type: application/json"
 
 接口统一返回 `{"code": 0, "message": "成功", "data": ...}`；失败时返回 `{"code", "sub_code", "message"}` 及对应的 HTTP 状态码(如流程不存在为 404)。执行流程的 `data` 包含：
 
-- `results`：流程中 `example.collect` 节点收集的结果
-- `trace`：节点执行轨迹(按开始顺序)，含分支关系、循环序号(`loop_index`)、输出数据与错误
-- `error`：节点返回 error 或 panic 导致执行中断时的错误
+- `instance_id`、`status`：流程实例ID及状态(completed/failed/canceled)
+- `results`：流程中 `example.collect` 节点的输出
+- `trace`：节点执行轨迹，每次节点执行一条，按执行序号 `seq` 排列：
+  - `from_seqs`：前驱执行的 `seq`，汇聚节点有多个
+  - `parent_seq`、`call_index`：由 for/while/groupaction 执行时调用方的 `seq` 及第几次调用(循环中即迭代序号)
+  - `status`、`relations`、`output`、`error`、`cost_ms`
+- `error`：节点返回 error 或 panic 时的首个错误
 
-样例服务通过包装节点注册表记录轨迹(`flowapp/modules/flow/trace`)，包装时保留了 join 与循环/节点组依赖的接口。
+执行状态由引擎写入 xdb 状态存储(`glowflow_example` 库的 `flow_instance_state`、`flow_node_state` 表)，`trace` 与 `results` 从中读取，可按实例ID在库中查询历史执行。
 
 | 接口 | 说明 |
 |---|---|
@@ -95,6 +98,20 @@ curl -X POST http://127.0.0.1:18080/flow/run -H "Content-Type: application/json"
 |---|---|---|
 | `fulfill_chain` | `order_fulfill` | 消费下单事件时执行的流程 |
 | `run_timeout` | 30 | 单次流程执行的最长时间(秒) |
+| `state_db` | `example` | 执行状态使用的 `dbs` 连接名 |
+| `state_level` | 空(即 `node`) | 执行状态记录级别：`none` / `instance` / `node`；不是 `node` 时 `/flow/run` 不返回 `trace` 与 `results`。单个流程可在定义中用 `metadata.extparams.state_level` 覆盖 |
+
+### 执行状态的耗时
+
+每次节点执行同步写入两次状态(开始、结束)，实例开始、结束各写入一次。本地(Windows + Docker Desktop 中的 SQL Server)每个流程执行 30 次的平均耗时：
+
+| 流程(节点执行数) | node | instance | none |
+|---|---|---|---|
+| `device_alarm` 正常(8) | 110 ms | 12 ms | 0 ms |
+| `order_create` 转人工审核(11) | 184 ms | 14 ms | 0.6 ms |
+| `order_fulfill` 正常(21，含 60ms 延时) | 402 ms | 95 ms | 81.5 ms |
+
+单次写入约 6.5 ms，其中约 4 ms 是该环境下 SQL Server 提交事务刷日志的耗时(开启 `DELAYED_DURABILITY` 后单次写入约 2.6 ms)。生产环境的耗时取决于数据库；执行频繁或循环次数多的流程可将记录级别设为 `instance` 或 `none`。
 
 ## 模拟数据
 
