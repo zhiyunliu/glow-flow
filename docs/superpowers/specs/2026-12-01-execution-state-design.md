@@ -1,6 +1,6 @@
 # 执行状态持久化设计（阶段一）
 
-> 状态：已确认，实施中
+> 状态：已实施(glow-flow 9b9e7ec、a773ec6、0af14dc、61ea640；glow-flow-manager dc41d37)
 >
 > 涉及范围：glow-flow 引擎与运行时、三种状态存储(memory/redis/xdb)、examples/flowapp、glow-flow-manager 执行历史
 
