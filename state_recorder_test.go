@@ -532,6 +532,41 @@ func TestStateWriteFailures(t *testing.T) {
 	})
 }
 
+// slowStorage 写入节点 running 状态时延迟
+type slowStorage struct {
+	glowflow.StateStorage
+	delay time.Duration
+}
+
+func (s *slowStorage) SaveNodeState(ctx context.Context, state glowflow.NodeState) error {
+	if state.Status == glowflow.NodeStatusRunning {
+		time.Sleep(s.delay)
+	}
+	return s.StateStorage.SaveNodeState(ctx, state)
+}
+
+func TestStateNodeDurationExcludesStateWrite(t *testing.T) {
+	const delay = 80 * time.Millisecond
+	storage := &slowStorage{StateStorage: memory.NewStateStorage(), delay: delay}
+	engine, _ := newStateEngine(t, chainOf([]glowflow.NodeDefinition{nodeDef("a", stateNodeType, nil)}), glowflow.WithStateStorage(storage))
+
+	instanceID, err := engine.Dispatch(context.Background(), "state-flow", "in")
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	states := nodeStates(t, storage, instanceID)
+	if len(states) != 1 {
+		t.Fatalf("node states = %#v", states)
+	}
+	if cost := states[0].FinishedAt.Sub(*states[0].StartedAt); cost >= delay {
+		t.Fatalf("node duration = %s, should not include the %s state write", cost, delay)
+	}
+	inst := instanceState(t, storage, instanceID)
+	if cost := inst.FinishedAt.Sub(inst.CreatedAt); cost < delay {
+		t.Fatalf("instance duration = %s, want wall time including state writes", cost)
+	}
+}
+
 func TestStateRecordsUnserializableData(t *testing.T) {
 	storage := memory.NewStateStorage()
 	engine, _ := newStateEngine(t, chainOf([]glowflow.NodeDefinition{nodeDef("a", stateNodeType, nil)}), glowflow.WithStateStorage(storage))

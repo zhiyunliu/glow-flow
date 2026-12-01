@@ -181,9 +181,13 @@ func (r *instanceRecorder) nodeStarted(ctx Context, e *nodeExec) error {
 	e.state.Status = NodeStatusRunning
 	e.state.StartedAt = &now
 	state := e.state
-	return r.write(ctx, "save node state", func(c context.Context) error {
+	err := r.write(ctx, "save node state", func(c context.Context) error {
 		return r.storage.SaveNodeState(c, state)
 	})
+	// 执行结果中的开始时间取写入完成后，节点耗时不含状态写入
+	started := time.Now()
+	e.state.StartedAt = &started
+	return err
 }
 
 // nodeFinished 写入节点执行结果，output 为输出消息数据的快照；严格模式下写入失败返回错误
