@@ -21,17 +21,20 @@ type chainSeries struct {
 type chainRuntime struct {
 	definition ChainDefinition
 	compiled   *CompiledChain
+	stateLevel StateLevel // 流程定义覆盖的记录级别，为空时使用引擎设置
 }
 
 // NewEngine creates a new engine with the given options.
 func NewEngine(opts ...Option) *Engine {
 	engine := &Engine{
 		options: &options{
-			dataRepository: DefaultRepository,
-			stateStorage:   DefaultStateStorage,
-			registry:       DefaultRegistry,
-			compiler:       DefaultChainCompiler,
-			dispatcher:     DefaultDispatcher,
+			dataRepository:    DefaultRepository,
+			stateStorage:      DefaultStateStorage,
+			stateLevel:        StateLevelNode,
+			stateWriteTimeout: defaultStateWriteTimeout,
+			registry:          DefaultRegistry,
+			compiler:          DefaultChainCompiler,
+			dispatcher:        DefaultDispatcher,
 		},
 		chains: cmap.New[*chainSeries](),
 	}
@@ -55,7 +58,13 @@ func (e *Engine) Run() error {
 	return nil
 }
 
+// Dispatch 执行流程最新版本并等待执行结束，返回实例ID及首个节点执行错误。
+// 流程已开始执行时，出错也返回实例ID(可按实例ID查询执行状态)。
+// 配置了状态存储时，按记录级别写入实例状态及每次节点执行的记录。
 func (e *Engine) Dispatch(ctx context.Context, chainID string, data any) (string, error) {
+	if ctx == nil {
+		return "", fmt.Errorf("context is nil")
+	}
 	series, ok := e.chains.Get(chainID)
 	if !ok {
 		return "", fmt.Errorf("flow not loaded: %s", chainID)
@@ -75,11 +84,45 @@ func (e *Engine) Dispatch(ctx context.Context, chainID string, data any) (string
 	}
 	msg := NewMessage(instanceID, data)
 
-	err = e.options.dispatcher.Dispatch(NewContext(ctx, instanceID), flow.compiled, msg)
-	if err != nil {
-		return "", err
+	rec := e.newRecorder(flow, instanceID)
+	if rec != nil {
+		ctx = withRecorder(ctx, rec)
 	}
-	return instanceID, nil
+	flowCtx := NewContext(ctx, instanceID)
+	if err := rec.start(flowCtx, data); err != nil {
+		return instanceID, err
+	}
+	err = e.options.dispatcher.Dispatch(flowCtx, flow.compiled, msg)
+	rec.finish(flowCtx, err)
+	return instanceID, err
+}
+
+// newRecorder 创建实例的状态记录器；未配置状态存储或记录级别为 none 时返回 nil
+func (e *Engine) newRecorder(flow *chainRuntime, instanceID string) *instanceRecorder {
+	if e.options.stateStorage == nil {
+		return nil
+	}
+	level := flow.stateLevel
+	if level == "" {
+		level = e.options.stateLevel
+	}
+	if _, err := ParseStateLevel(string(level)); err != nil {
+		level = StateLevelNode
+	}
+	if level == StateLevelNone {
+		return nil
+	}
+	return &instanceRecorder{
+		storage: e.options.stateStorage,
+		level:   level,
+		strict:  e.options.stateStrict,
+		timeout: e.options.stateWriteTimeout,
+		state: InstanceState{
+			InstanceID: instanceID,
+			ChainID:    flow.definition.ID,
+			Version:    flow.definition.Version,
+		},
+	}
 }
 
 // Stop stops the engine.
@@ -117,6 +160,10 @@ func (e *Engine) loadLocked(def ChainDefinition) error {
 	if def.Version == "" {
 		return fmt.Errorf("chain version is empty")
 	}
+	stateLevel, err := chainStateLevel(def)
+	if err != nil {
+		return err
+	}
 	compiled, err := e.options.compiler.Compile(def, e.options.registry)
 	if err != nil {
 		return err
@@ -126,7 +173,7 @@ func (e *Engine) loadLocked(def ChainDefinition) error {
 		series = &chainSeries{versions: make(map[string]*chainRuntime)}
 		e.chains.Set(def.ID, series)
 	}
-	series.versions[def.Version] = &chainRuntime{definition: def, compiled: compiled}
+	series.versions[def.Version] = &chainRuntime{definition: def, compiled: compiled, stateLevel: stateLevel}
 	series.latestVersion = def.Version
 	return nil
 }
