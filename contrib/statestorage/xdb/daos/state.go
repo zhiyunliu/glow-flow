@@ -14,7 +14,7 @@ type instanceIDParam struct {
 
 type nodeKeyParam struct {
 	InstanceID string `json:"instance_id"`
-	NodeID     string `json:"node_id"`
+	Seq        int64  `json:"seq"`
 }
 
 // InstanceStateFilter 实例状态查询条件，空值条件不参与过滤。
@@ -26,7 +26,7 @@ type InstanceStateFilter struct {
 	Offset   int
 }
 
-// NodeStateFilter 节点状态查询条件，空值条件不参与过滤；NodeID 为模糊匹配。
+// NodeStateFilter 节点执行记录查询条件，空值条件不参与过滤；NodeID 为模糊匹配。
 type NodeStateFilter struct {
 	InstanceID string
 	ChainID    string
@@ -65,6 +65,7 @@ func ListInstanceStates(ctx context.Context, dbObj xdb.Executer, filter Instance
 	return
 }
 
+// DeleteInstanceState 删除实例状态及其节点执行记录。
 func DeleteInstanceState(ctx context.Context, dbObj xdb.Executer, instanceID string) (err error) {
 	_, err = dbObj.Exec(ctx, sqls.DeleteInstanceState, instanceIDParam{InstanceID: instanceID})
 	return
@@ -75,10 +76,10 @@ func SaveNodeState(ctx context.Context, dbObj xdb.Executer, state *models.NodeSt
 	return
 }
 
-// GetNodeState 查询节点状态，记录不存在时返回 xdb.ErrEmptyError。
-func GetNodeState(ctx context.Context, dbObj xdb.Executer, instanceID string, nodeID string) (result *models.NodeState, err error) {
+// GetNodeState 查询节点执行记录，记录不存在时返回 xdb.ErrEmptyError。
+func GetNodeState(ctx context.Context, dbObj xdb.Executer, instanceID string, seq int64) (result *models.NodeState, err error) {
 	result = &models.NodeState{}
-	err = dbObj.FirstAs(ctx, sqls.GetNodeState, nodeKeyParam{InstanceID: instanceID, NodeID: nodeID}, result)
+	err = dbObj.FirstAs(ctx, sqls.GetNodeState, nodeKeyParam{InstanceID: instanceID, Seq: seq}, result)
 	return
 }
 
@@ -97,11 +98,6 @@ func ListNodeStates(ctx context.Context, dbObj xdb.Executer, filter NodeStateFil
 		"limit":       filter.Limit,
 	}
 	err = dbObj.QueryAs(ctx, query, params, &result)
-	return
-}
-
-func DeleteNodeState(ctx context.Context, dbObj xdb.Executer, instanceID string, nodeID string) (err error) {
-	_, err = dbObj.Exec(ctx, sqls.DeleteNodeState, nodeKeyParam{InstanceID: instanceID, NodeID: nodeID})
 	return
 }
 

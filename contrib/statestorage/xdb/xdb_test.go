@@ -139,7 +139,7 @@ func TestXDBStorageInstanceStateContract(t *testing.T) {
 
 func TestXDBStorageNodeStateContract(t *testing.T) {
 	ctx := context.Background()
-	storage, _ := newTestXDBStorage(t)
+	storage, dbObj := newTestXDBStorage(t)
 	startedAt := time.Date(2026, 8, 1, 11, 0, 0, 0, time.UTC)
 	finishedAt := startedAt.Add(time.Minute)
 
@@ -149,6 +149,7 @@ func TestXDBStorageNodeStateContract(t *testing.T) {
 			ChainID:    "flow-a",
 			Version:    "v1",
 			NodeID:     "node-c",
+			Seq:        3,
 			Status:     glowflow.NodeStatusSkipped,
 			Metadata:   map[string]any{"reason": "branch"},
 		},
@@ -157,6 +158,7 @@ func TestXDBStorageNodeStateContract(t *testing.T) {
 			ChainID:    "flow-a",
 			Version:    "v1",
 			NodeID:     "node-a",
+			Seq:        1,
 			Status:     glowflow.NodeStatusRunning,
 			Attempts:   1,
 			Input:      map[string]any{"payload": "in"},
@@ -169,7 +171,13 @@ func TestXDBStorageNodeStateContract(t *testing.T) {
 			ChainID:    "flow-a",
 			Version:    "v2",
 			NodeID:     "node-b",
+			Seq:        2,
+			ParentSeq:  1,
+			CallIndex:  2,
+			FromSeqs:   []int64{1},
 			Status:     glowflow.NodeStatusCompleted,
+			Relations:  []string{"success"},
+			End:        true,
 			Attempts:   2,
 			StartedAt:  &startedAt,
 			FinishedAt: &finishedAt,
@@ -179,6 +187,7 @@ func TestXDBStorageNodeStateContract(t *testing.T) {
 			ChainID:    "flow-b",
 			Version:    "v1",
 			NodeID:     "node-a",
+			Seq:        1,
 			Status:     glowflow.NodeStatusFailed,
 			Attempts:   3,
 			Error:      "boom",
@@ -187,16 +196,21 @@ func TestXDBStorageNodeStateContract(t *testing.T) {
 
 	for _, state := range states {
 		if err := storage.SaveNodeState(ctx, state); err != nil {
-			t.Fatalf("save node state %q/%q: %v", state.InstanceID, state.NodeID, err)
+			t.Fatalf("save node state %q/%d: %v", state.InstanceID, state.Seq, err)
 		}
 	}
-
-	got, err := storage.GetNodeState(ctx, "inst-001", "node-a")
-	if err != nil {
-		t.Fatalf("get node state: %v", err)
+	if seq := dbObj.lastParams["seq"]; seq != float64(1) {
+		t.Fatalf("save node state seq param = %#v, want 1", seq)
 	}
-	if !reflect.DeepEqual(got, states[1]) {
-		t.Fatalf("node state = %#v, want %#v", got, states[1])
+
+	for _, want := range states[1:3] {
+		got, err := storage.GetNodeState(ctx, want.InstanceID, want.Seq)
+		if err != nil {
+			t.Fatalf("get node state %d: %v", want.Seq, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("node state = %#v, want %#v", got, want)
+		}
 	}
 
 	list, err := storage.ListNodeStates(ctx, glowflow.NodeStateFilter{
@@ -210,17 +224,25 @@ func TestXDBStorageNodeStateContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list node states: %v", err)
 	}
-	if gotIDs := nodeStateIDs(list); !reflect.DeepEqual(gotIDs, []string{"inst-001/node-b", "inst-001/node-c"}) {
-		t.Fatalf("node list IDs = %#v, want deterministic offset order", gotIDs)
+	if gotIDs := nodeStateIDs(list); !reflect.DeepEqual(gotIDs, []string{"inst-001/2", "inst-001/3"}) {
+		t.Fatalf("node list IDs = %#v, want ordered by seq", gotIDs)
 	}
 
-	if err := storage.DeleteNodeState(ctx, "inst-001", "node-a"); err != nil {
-		t.Fatalf("delete node state: %v", err)
+	// 删除实例同时删除其节点执行记录
+	if err := storage.DeleteInstanceState(ctx, "inst-001"); err != nil {
+		t.Fatalf("delete instance state: %v", err)
 	}
-	if _, err := storage.GetNodeState(ctx, "inst-001", "node-a"); !errors.Is(err, glowflow.ErrStateNotFound) {
+	if _, err := storage.GetNodeState(ctx, "inst-001", 1); !errors.Is(err, glowflow.ErrStateNotFound) {
 		t.Fatalf("deleted node state error = %v, want ErrStateNotFound", err)
 	}
-	if _, err := storage.GetNodeState(ctx, "inst-missing", "node-missing"); !errors.Is(err, glowflow.ErrStateNotFound) {
+	all, err := storage.ListNodeStates(ctx, glowflow.NodeStateFilter{})
+	if err != nil {
+		t.Fatalf("list node states after delete: %v", err)
+	}
+	if gotIDs := nodeStateIDs(all); !reflect.DeepEqual(gotIDs, []string{"inst-002/1"}) {
+		t.Fatalf("node IDs after delete = %#v", gotIDs)
+	}
+	if _, err := storage.GetNodeState(ctx, "inst-missing", 1); !errors.Is(err, glowflow.ErrStateNotFound) {
 		t.Fatalf("missing node state error = %v, want ErrStateNotFound", err)
 	}
 }
@@ -229,7 +251,7 @@ func TestXDBStorageReturnsDecodeErrorForMalformedStateData(t *testing.T) {
 	ctx := context.Background()
 	storage, dbObj := newTestXDBStorage(t)
 	dbObj.instances["inst-bad"] = &models.InstanceState{InstanceID: "inst-bad", StateData: "{bad"}
-	dbObj.nodes["inst-bad/node-bad"] = &models.NodeState{InstanceID: "inst-bad", NodeID: "node-bad", StateData: "{bad"}
+	dbObj.nodes[nodeKey("inst-bad", 1)] = &models.NodeState{InstanceID: "inst-bad", Seq: 1, NodeID: "node-bad", StateData: "{bad"}
 
 	if _, err := storage.GetInstanceState(ctx, "inst-bad"); err == nil || errors.Is(err, glowflow.ErrStateNotFound) {
 		t.Fatalf("malformed instance state error = %v, want decode error", err)
@@ -237,7 +259,7 @@ func TestXDBStorageReturnsDecodeErrorForMalformedStateData(t *testing.T) {
 	if _, err := storage.ListInstanceStates(ctx, glowflow.InstanceStateFilter{}); err == nil {
 		t.Fatalf("malformed instance list should return decode error")
 	}
-	if _, err := storage.GetNodeState(ctx, "inst-bad", "node-bad"); err == nil || errors.Is(err, glowflow.ErrStateNotFound) {
+	if _, err := storage.GetNodeState(ctx, "inst-bad", 1); err == nil || errors.Is(err, glowflow.ErrStateNotFound) {
 		t.Fatalf("malformed node state error = %v, want decode error", err)
 	}
 }
@@ -250,7 +272,7 @@ func TestXDBStoragePropagatesDatabaseErrors(t *testing.T) {
 	if _, err := storage.GetInstanceState(ctx, "inst-001"); !errors.Is(err, dbObj.err) {
 		t.Fatalf("get instance error = %v, want db error", err)
 	}
-	if err := storage.SaveNodeState(ctx, glowflow.NodeState{InstanceID: "i", NodeID: "n"}); !errors.Is(err, dbObj.err) {
+	if err := storage.SaveNodeState(ctx, glowflow.NodeState{InstanceID: "i", NodeID: "n", Seq: 1}); !errors.Is(err, dbObj.err) {
 		t.Fatalf("save node error = %v, want db error", err)
 	}
 }
@@ -304,7 +326,6 @@ func (e *memoryExecuter) Exec(ctx context.Context, query string, input any, opts
 	params := toParams(input)
 	e.lastQuery, e.lastParams = query, params
 	instanceID, _ := params["instance_id"].(string)
-	nodeID, _ := params["node_id"].(string)
 	switch query {
 	case sqls.SaveInstanceState:
 		row := &models.InstanceState{}
@@ -312,12 +333,15 @@ func (e *memoryExecuter) Exec(ctx context.Context, query string, input any, opts
 		e.instances[instanceID] = row
 	case sqls.DeleteInstanceState:
 		delete(e.instances, instanceID)
+		for key, row := range e.nodes {
+			if row.InstanceID == instanceID {
+				delete(e.nodes, key)
+			}
+		}
 	case sqls.SaveNodeState:
 		row := &models.NodeState{}
 		remarshal(input, row)
-		e.nodes[instanceID+"/"+nodeID] = row
-	case sqls.DeleteNodeState:
-		delete(e.nodes, instanceID+"/"+nodeID)
+		e.nodes[nodeKey(instanceID, row.Seq)] = row
 	default:
 		return nil, fmt.Errorf("unexpected Exec sql:\n%s", query)
 	}
@@ -331,7 +355,7 @@ func (e *memoryExecuter) FirstAs(ctx context.Context, query string, input any, r
 	params := toParams(input)
 	e.lastQuery, e.lastParams = query, params
 	instanceID, _ := params["instance_id"].(string)
-	nodeID, _ := params["node_id"].(string)
+	seq, _ := params["seq"].(float64)
 	switch query {
 	case sqls.GetInstanceState:
 		row, ok := e.instances[instanceID]
@@ -340,7 +364,7 @@ func (e *memoryExecuter) FirstAs(ctx context.Context, query string, input any, r
 		}
 		*result.(*models.InstanceState) = *row
 	case sqls.GetNodeState:
-		row, ok := e.nodes[instanceID+"/"+nodeID]
+		row, ok := e.nodes[nodeKey(instanceID, int64(seq))]
 		if !ok {
 			return gluexdb.ErrEmptyError
 		}
@@ -389,13 +413,17 @@ func (e *memoryExecuter) QueryAs(ctx context.Context, query string, input any, r
 			if rows[i].InstanceID != rows[j].InstanceID {
 				return rows[i].InstanceID < rows[j].InstanceID
 			}
-			return rows[i].NodeID < rows[j].NodeID
+			return rows[i].Seq < rows[j].Seq
 		})
 		*result.(*[]*models.NodeState) = paginate(rows, offset, limit)
 	default:
 		return fmt.Errorf("unexpected QueryAs sql:\n%s", query)
 	}
 	return nil
+}
+
+func nodeKey(instanceID string, seq int64) string {
+	return fmt.Sprintf("%s/%d", instanceID, seq)
 }
 
 func toParams(input any) map[string]any {
@@ -456,7 +484,7 @@ func instanceStateIDs(states []glowflow.InstanceState) []string {
 func nodeStateIDs(states []glowflow.NodeState) []string {
 	ids := make([]string, 0, len(states))
 	for _, state := range states {
-		ids = append(ids, state.InstanceID+"/"+state.NodeID)
+		ids = append(ids, nodeKey(state.InstanceID, state.Seq))
 	}
 	return ids
 }

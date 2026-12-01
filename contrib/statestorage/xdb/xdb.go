@@ -80,6 +80,7 @@ func (s *xdbStorage) ListInstanceStates(ctx context.Context, filter glowflow.Ins
 	return states, nil
 }
 
+// DeleteInstanceState 删除实例状态及其节点执行记录
 func (s *xdbStorage) DeleteInstanceState(ctx context.Context, instanceID string) error {
 	return daos.DeleteInstanceState(ctx, dbResolver(s.dbConnName), instanceID)
 }
@@ -91,6 +92,7 @@ func (s *xdbStorage) SaveNodeState(ctx context.Context, state glowflow.NodeState
 	}
 	return daos.SaveNodeState(ctx, dbResolver(s.dbConnName), &models.NodeState{
 		InstanceID: state.InstanceID,
+		Seq:        state.Seq,
 		NodeID:     state.NodeID,
 		ChainID:    state.ChainID,
 		Version:    state.Version,
@@ -100,11 +102,11 @@ func (s *xdbStorage) SaveNodeState(ctx context.Context, state glowflow.NodeState
 	})
 }
 
-func (s *xdbStorage) GetNodeState(ctx context.Context, instanceID string, nodeID string) (glowflow.NodeState, error) {
-	row, err := daos.GetNodeState(ctx, dbResolver(s.dbConnName), instanceID, nodeID)
+func (s *xdbStorage) GetNodeState(ctx context.Context, instanceID string, seq int64) (glowflow.NodeState, error) {
+	row, err := daos.GetNodeState(ctx, dbResolver(s.dbConnName), instanceID, seq)
 	if err != nil {
 		if errors.Is(err, gluexdb.ErrEmptyError) {
-			return glowflow.NodeState{}, fmt.Errorf("node state %q/%q: %w", instanceID, nodeID, glowflow.ErrStateNotFound)
+			return glowflow.NodeState{}, fmt.Errorf("node state %q/%d: %w", instanceID, seq, glowflow.ErrStateNotFound)
 		}
 		return glowflow.NodeState{}, err
 	}
@@ -138,10 +140,6 @@ func (s *xdbStorage) ListNodeStates(ctx context.Context, filter glowflow.NodeSta
 	return states, nil
 }
 
-func (s *xdbStorage) DeleteNodeState(ctx context.Context, instanceID string, nodeID string) error {
-	return daos.DeleteNodeState(ctx, dbResolver(s.dbConnName), instanceID, nodeID)
-}
-
 func decodeInstanceState(row *models.InstanceState) (glowflow.InstanceState, error) {
 	var state glowflow.InstanceState
 	if err := json.Unmarshal([]byte(row.StateData), &state); err != nil {
@@ -153,7 +151,7 @@ func decodeInstanceState(row *models.InstanceState) (glowflow.InstanceState, err
 func decodeNodeState(row *models.NodeState) (glowflow.NodeState, error) {
 	var state glowflow.NodeState
 	if err := json.Unmarshal([]byte(row.StateData), &state); err != nil {
-		return glowflow.NodeState{}, fmt.Errorf("decode node state %q/%q: %w", row.InstanceID, row.NodeID, err)
+		return glowflow.NodeState{}, fmt.Errorf("decode node state %q/%d: %w", row.InstanceID, row.Seq, err)
 	}
 	return state, nil
 }

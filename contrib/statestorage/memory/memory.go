@@ -11,22 +11,38 @@ import (
 	glowflow "github.com/zhiyunliu/glow-flow"
 )
 
-func NewStateStorage() glowflow.StateStorage {
-	return &memoryStateStorage{
-		instances: make(map[string]glowflow.InstanceState),
-		nodes:     make(map[memoryNodeKey]glowflow.NodeState),
+// DefaultMaxInstances 内存存储默认最多保存的实例数
+const DefaultMaxInstances = 1000
+
+type Option func(*memoryStateStorage)
+
+// WithMaxInstances 最多保存的实例数，超出时按结束先后淘汰已结束(completed/failed/canceled)的实例及其节点执行记录，
+// 未结束的实例不淘汰；n<=0 表示不限制。
+func WithMaxInstances(n int) Option {
+	return func(s *memoryStateStorage) {
+		s.maxInstances = n
 	}
 }
 
-type memoryStateStorage struct {
-	mu        sync.RWMutex
-	instances map[string]glowflow.InstanceState
-	nodes     map[memoryNodeKey]glowflow.NodeState
+// NewStateStorage 创建内存状态存储，默认最多保存 DefaultMaxInstances 个实例
+func NewStateStorage(opts ...Option) glowflow.StateStorage {
+	s := &memoryStateStorage{
+		maxInstances: DefaultMaxInstances,
+		instances:    make(map[string]glowflow.InstanceState),
+		nodes:        make(map[string]map[int64]glowflow.NodeState),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
-type memoryNodeKey struct {
-	instanceID string
-	nodeID     string
+type memoryStateStorage struct {
+	mu           sync.RWMutex
+	maxInstances int
+	instances    map[string]glowflow.InstanceState
+	nodes        map[string]map[int64]glowflow.NodeState // 实例ID -> 执行序号 -> 节点执行记录
+	finished     []string                                // 按结束先后排列的已结束实例ID，用于淘汰
 }
 
 func (s *memoryStateStorage) SaveInstanceState(ctx context.Context, state glowflow.InstanceState) error {
@@ -36,8 +52,33 @@ func (s *memoryStateStorage) SaveInstanceState(ctx context.Context, state glowfl
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev, existed := s.instances[state.InstanceID]
 	s.instances[state.InstanceID] = cloneInstanceState(state)
+	if isFinished(state.Status) && !(existed && isFinished(prev.Status)) {
+		s.finished = append(s.finished, state.InstanceID)
+	}
+	s.evictLocked()
 	return nil
+}
+
+// evictLocked 实例数超出上限时淘汰最早结束的实例
+func (s *memoryStateStorage) evictLocked() {
+	for s.maxInstances > 0 && len(s.instances) > s.maxInstances && len(s.finished) > 0 {
+		id := s.finished[0]
+		s.finished = s.finished[1:]
+		if state, ok := s.instances[id]; ok && isFinished(state.Status) {
+			delete(s.instances, id)
+			delete(s.nodes, id)
+		}
+	}
+}
+
+func isFinished(status glowflow.InstanceStatus) bool {
+	switch status {
+	case glowflow.InstanceStatusCompleted, glowflow.InstanceStatusFailed, glowflow.InstanceStatusCanceled:
+		return true
+	}
+	return false
 }
 
 func (s *memoryStateStorage) GetInstanceState(ctx context.Context, instanceID string) (glowflow.InstanceState, error) {
@@ -94,6 +135,13 @@ func (s *memoryStateStorage) DeleteInstanceState(ctx context.Context, instanceID
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.instances, instanceID)
+	delete(s.nodes, instanceID)
+	for i, id := range s.finished {
+		if id == instanceID {
+			s.finished = append(s.finished[:i], s.finished[i+1:]...)
+			break
+		}
+	}
 	return nil
 }
 
@@ -104,20 +152,25 @@ func (s *memoryStateStorage) SaveNodeState(ctx context.Context, state glowflow.N
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.nodes[memoryNodeKey{instanceID: state.InstanceID, nodeID: state.NodeID}] = cloneNodeState(state)
+	nodes := s.nodes[state.InstanceID]
+	if nodes == nil {
+		nodes = make(map[int64]glowflow.NodeState)
+		s.nodes[state.InstanceID] = nodes
+	}
+	nodes[state.Seq] = cloneNodeState(state)
 	return nil
 }
 
-func (s *memoryStateStorage) GetNodeState(ctx context.Context, instanceID string, nodeID string) (glowflow.NodeState, error) {
+func (s *memoryStateStorage) GetNodeState(ctx context.Context, instanceID string, seq int64) (glowflow.NodeState, error) {
 	if err := ctx.Err(); err != nil {
 		return glowflow.NodeState{}, err
 	}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	state, ok := s.nodes[memoryNodeKey{instanceID: instanceID, nodeID: nodeID}]
+	state, ok := s.nodes[instanceID][seq]
 	if !ok {
-		return glowflow.NodeState{}, fmt.Errorf("node state %q/%q: %w", instanceID, nodeID, glowflow.ErrStateNotFound)
+		return glowflow.NodeState{}, fmt.Errorf("node state %q/%d: %w", instanceID, seq, glowflow.ErrStateNotFound)
 	}
 	return cloneNodeState(state), nil
 }
@@ -130,48 +183,32 @@ func (s *memoryStateStorage) ListNodeStates(ctx context.Context, filter glowflow
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	keys := make([]memoryNodeKey, 0, len(s.nodes))
-	for key := range s.nodes {
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(i int, j int) bool {
-		return nodeStateID(keys[i]) < nodeStateID(keys[j])
-	})
-
 	statuses := nodeStatusSet(filter.Statuses)
-	states := make([]glowflow.NodeState, 0, len(keys))
-	for _, key := range keys {
-		state := s.nodes[key]
-		if filter.InstanceID != "" && state.InstanceID != filter.InstanceID {
+	states := make([]glowflow.NodeState, 0)
+	for instanceID, nodes := range s.nodes {
+		if filter.InstanceID != "" && instanceID != filter.InstanceID {
 			continue
 		}
-		if filter.ChainID != "" && state.ChainID != filter.ChainID {
-			continue
+		for _, state := range nodes {
+			if filter.ChainID != "" && state.ChainID != filter.ChainID {
+				continue
+			}
+			if filter.NodeID != "" && !strings.Contains(state.NodeID, filter.NodeID) {
+				continue
+			}
+			if len(statuses) > 0 && !statuses[state.Status] {
+				continue
+			}
+			states = append(states, cloneNodeState(state))
 		}
-		if filter.NodeID != "" && !strings.Contains(state.NodeID, filter.NodeID) {
-			continue
-		}
-		if len(statuses) > 0 && !statuses[state.Status] {
-			continue
-		}
-		states = append(states, cloneNodeState(state))
 	}
+	sort.Slice(states, func(i int, j int) bool {
+		if states[i].InstanceID != states[j].InstanceID {
+			return states[i].InstanceID < states[j].InstanceID
+		}
+		return states[i].Seq < states[j].Seq
+	})
 	return paginateNodes(states, filter.Offset, filter.Limit), nil
-}
-
-func (s *memoryStateStorage) DeleteNodeState(ctx context.Context, instanceID string, nodeID string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.nodes, memoryNodeKey{instanceID: instanceID, nodeID: nodeID})
-	return nil
-}
-
-func nodeStateID(key memoryNodeKey) string {
-	return key.instanceID + "/" + key.nodeID
 }
 
 func instanceStatusSet(statuses []glowflow.InstanceStatus) map[glowflow.InstanceStatus]bool {
@@ -221,6 +258,7 @@ func paginateNodes(states []glowflow.NodeState, offset int, limit int) []glowflo
 func cloneInstanceState(state glowflow.InstanceState) glowflow.InstanceState {
 	state.CurrentNodeIDs = append([]string(nil), state.CurrentNodeIDs...)
 	state.Variables = cloneMap(state.Variables)
+	state.Input = cloneAny(state.Input)
 	if state.FinishedAt != nil {
 		finishedAt := *state.FinishedAt
 		state.FinishedAt = &finishedAt
@@ -229,6 +267,8 @@ func cloneInstanceState(state glowflow.InstanceState) glowflow.InstanceState {
 }
 
 func cloneNodeState(state glowflow.NodeState) glowflow.NodeState {
+	state.FromSeqs = append([]int64(nil), state.FromSeqs...)
+	state.Relations = append([]string(nil), state.Relations...)
 	state.Input = cloneAny(state.Input)
 	state.Output = cloneAny(state.Output)
 	state.Metadata = cloneMap(state.Metadata)

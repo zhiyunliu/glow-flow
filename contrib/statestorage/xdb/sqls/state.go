@@ -48,18 +48,22 @@ const ListInstanceStates = listInstanceStates
 const ListInstanceStatesWithLimit = listInstanceStates + `
 FETCH NEXT @{limit} ROWS ONLY`
 
+// DeleteInstanceState 删除实例状态及其节点执行记录。
 const DeleteInstanceState = `--sql
+DELETE FROM dbo.flow_node_state
+WHERE instance_id = @{instance_id};
 DELETE FROM dbo.flow_instance_state
-WHERE instance_id = @{instance_id}`
+WHERE instance_id = @{instance_id};`
 
-// SaveNodeState 原子写入（存在则更新，不存在则插入）节点状态。
+// SaveNodeState 原子写入（存在则更新，不存在则插入）节点执行记录，按 (instance_id, seq) 匹配。
 const SaveNodeState = `--sql
 MERGE dbo.flow_node_state WITH (HOLDLOCK) AS target
-USING (SELECT @{instance_id} AS instance_id, @{node_id} AS node_id) AS source
+USING (SELECT @{instance_id} AS instance_id, @{seq} AS seq) AS source
 	ON target.instance_id = source.instance_id
-	AND target.node_id = source.node_id
+	AND target.seq = source.seq
 WHEN MATCHED THEN
 	UPDATE SET
+		node_id = @{node_id},
 		chain_id = @{chain_id},
 		[version] = @{version},
 		[status] = @{status},
@@ -67,12 +71,13 @@ WHEN MATCHED THEN
 		state_data = @{state_data},
 		update_time = GETDATE()
 WHEN NOT MATCHED THEN
-	INSERT (instance_id, node_id, chain_id, [version], [status], attempts, state_data, create_time, update_time)
-	VALUES (@{instance_id}, @{node_id}, @{chain_id}, @{version}, @{status}, @{attempts}, @{state_data}, GETDATE(), GETDATE());`
+	INSERT (instance_id, seq, node_id, chain_id, [version], [status], attempts, state_data, create_time, update_time)
+	VALUES (@{instance_id}, @{seq}, @{node_id}, @{chain_id}, @{version}, @{status}, @{attempts}, @{state_data}, GETDATE(), GETDATE());`
 
 const GetNodeState = `--sql
 SELECT
 	state.instance_id,
+	state.seq,
 	state.node_id,
 	state.chain_id,
 	state.[version] AS [version],
@@ -81,11 +86,12 @@ SELECT
 	state.state_data
 FROM dbo.flow_node_state AS state
 WHERE state.instance_id = @{instance_id}
-	AND state.node_id = @{node_id}`
+	AND state.seq = @{seq}`
 
 const listNodeStates = `--sql
 SELECT
 	state.instance_id,
+	state.seq,
 	state.node_id,
 	state.chain_id,
 	state.[version] AS [version],
@@ -98,7 +104,7 @@ WHERE 1 = 1
 	&{state.chain_id}
 	&{like %state.node_id%}
 	&{in state.status}
-ORDER BY state.instance_id, state.node_id
+ORDER BY state.instance_id, state.seq
 OFFSET @{offset} ROWS`
 
 // ListNodeStates 按条件查询节点状态，仅跳过 offset 行，不限制条数。
@@ -107,8 +113,3 @@ const ListNodeStates = listNodeStates
 // ListNodeStatesWithLimit 按条件分页查询节点状态。
 const ListNodeStatesWithLimit = listNodeStates + `
 FETCH NEXT @{limit} ROWS ONLY`
-
-const DeleteNodeState = `--sql
-DELETE FROM dbo.flow_node_state
-WHERE instance_id = @{instance_id}
-	AND node_id = @{node_id}`

@@ -7,15 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	redis "github.com/redis/go-redis/v9"
 	glowflow "github.com/zhiyunliu/glow-flow"
 )
 
+// 键结构：
+//   - glowflow:state:instance:{instanceID}  实例状态(string)
+//   - glowflow:state:instances               实例ID索引(set)
+//   - glowflow:state:nodes:{instanceID}      实例的节点执行记录(hash，field 为执行序号)
+//   - glowflow:state:node-instances          有节点执行记录的实例ID索引(set)，用于不指定实例的查询
 const (
 	redisInstanceIndexKey = "glowflow:state:instances"
-	redisNodeIndexKey     = "glowflow:state:nodes"
+	redisNodeIndexKey     = "glowflow:state:node-instances"
 )
 
 //go:embed save_instance_state.lua
@@ -27,14 +33,10 @@ var redisDeleteInstanceLua string
 //go:embed save_node_state.lua
 var redisSaveNodeLua string
 
-//go:embed delete_node_state.lua
-var redisDeleteNodeLua string
-
 var (
 	redisSaveInstanceScript   = redis.NewScript(redisSaveInstanceLua)
 	redisDeleteInstanceScript = redis.NewScript(redisDeleteInstanceLua)
 	redisSaveNodeScript       = redis.NewScript(redisSaveNodeLua)
-	redisDeleteNodeScript     = redis.NewScript(redisDeleteNodeLua)
 )
 
 type redisStorage struct {
@@ -102,8 +104,10 @@ func (s *redisStorage) ListInstanceStates(ctx context.Context, filter glowflow.I
 	return s.paginateInstances(states, filter.Offset, filter.Limit), nil
 }
 
+// DeleteInstanceState 删除实例状态及其节点执行记录
 func (s *redisStorage) DeleteInstanceState(ctx context.Context, instanceID string) error {
-	_, err := s.runRedisScript(ctx, redisDeleteInstanceScript, []string{s.instanceStateKey(instanceID), redisInstanceIndexKey}, instanceID)
+	keys := []string{s.instanceStateKey(instanceID), redisInstanceIndexKey, s.nodeStatesKey(instanceID), redisNodeIndexKey}
+	_, err := s.runRedisScript(ctx, redisDeleteInstanceScript, keys, instanceID)
 	return err
 }
 
@@ -112,16 +116,16 @@ func (s *redisStorage) SaveNodeState(ctx context.Context, state glowflow.NodeSta
 	if err != nil {
 		return err
 	}
-	id := s.nodeStateID(state.InstanceID, state.NodeID)
-	_, err = s.runRedisScript(ctx, redisSaveNodeScript, []string{s.nodeStateKey(state.InstanceID, state.NodeID), redisNodeIndexKey}, data, id)
+	keys := []string{s.nodeStatesKey(state.InstanceID), redisNodeIndexKey}
+	_, err = s.runRedisScript(ctx, redisSaveNodeScript, keys, strconv.FormatInt(state.Seq, 10), data, state.InstanceID)
 	return err
 }
 
-func (s *redisStorage) GetNodeState(ctx context.Context, instanceID string, nodeID string) (glowflow.NodeState, error) {
-	data, err := s.redis.Get(ctx, s.nodeStateKey(instanceID, nodeID)).Bytes()
+func (s *redisStorage) GetNodeState(ctx context.Context, instanceID string, seq int64) (glowflow.NodeState, error) {
+	data, err := s.redis.HGet(ctx, s.nodeStatesKey(instanceID), strconv.FormatInt(seq, 10)).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
-			return glowflow.NodeState{}, fmt.Errorf("node state %q/%q: %w", instanceID, nodeID, glowflow.ErrStateNotFound)
+			return glowflow.NodeState{}, fmt.Errorf("node state %q/%d: %w", instanceID, seq, glowflow.ErrStateNotFound)
 		}
 		return glowflow.NodeState{}, err
 	}
@@ -133,47 +137,48 @@ func (s *redisStorage) GetNodeState(ctx context.Context, instanceID string, node
 	return state, nil
 }
 
+// ListNodeStates 指定实例ID时只读取该实例的记录；未指定时遍历所有实例，仅适合排查使用
 func (s *redisStorage) ListNodeStates(ctx context.Context, filter glowflow.NodeStateFilter) ([]glowflow.NodeState, error) {
-	ids, err := s.redis.SMembers(ctx, redisNodeIndexKey).Result()
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(ids)
-
-	statuses := s.nodeStatusSet(filter.Statuses)
-	states := make([]glowflow.NodeState, 0, len(ids))
-	for _, id := range ids {
-		instanceID, nodeID, ok := strings.Cut(id, "/")
-		if !ok {
-			continue
-		}
-		state, err := s.GetNodeState(ctx, instanceID, nodeID)
+	instanceIDs := []string{filter.InstanceID}
+	if filter.InstanceID == "" {
+		ids, err := s.redis.SMembers(ctx, redisNodeIndexKey).Result()
 		if err != nil {
-			if errors.Is(err, glowflow.ErrStateNotFound) {
-				continue
-			}
 			return nil, err
 		}
-		if filter.InstanceID != "" && state.InstanceID != filter.InstanceID {
-			continue
-		}
-		if filter.ChainID != "" && state.ChainID != filter.ChainID {
-			continue
-		}
-		if filter.NodeID != "" && !strings.Contains(state.NodeID, filter.NodeID) {
-			continue
-		}
-		if len(statuses) > 0 && !statuses[state.Status] {
-			continue
-		}
-		states = append(states, state)
+		instanceIDs = ids
 	}
-	return s.paginateNodes(states, filter.Offset, filter.Limit), nil
-}
 
-func (s *redisStorage) DeleteNodeState(ctx context.Context, instanceID string, nodeID string) error {
-	_, err := s.runRedisScript(ctx, redisDeleteNodeScript, []string{s.nodeStateKey(instanceID, nodeID), redisNodeIndexKey}, s.nodeStateID(instanceID, nodeID))
-	return err
+	statuses := s.nodeStatusSet(filter.Statuses)
+	states := make([]glowflow.NodeState, 0)
+	for _, instanceID := range instanceIDs {
+		values, err := s.redis.HGetAll(ctx, s.nodeStatesKey(instanceID)).Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, value := range values {
+			var state glowflow.NodeState
+			if err := json.Unmarshal([]byte(value), &state); err != nil {
+				return nil, err
+			}
+			if filter.ChainID != "" && state.ChainID != filter.ChainID {
+				continue
+			}
+			if filter.NodeID != "" && !strings.Contains(state.NodeID, filter.NodeID) {
+				continue
+			}
+			if len(statuses) > 0 && !statuses[state.Status] {
+				continue
+			}
+			states = append(states, state)
+		}
+	}
+	sort.Slice(states, func(i int, j int) bool {
+		if states[i].InstanceID != states[j].InstanceID {
+			return states[i].InstanceID < states[j].InstanceID
+		}
+		return states[i].Seq < states[j].Seq
+	})
+	return s.paginateNodes(states, filter.Offset, filter.Limit), nil
 }
 
 func (s *redisStorage) runRedisScript(ctx context.Context, script *redis.Script, keys []string, args ...any) (any, error) {
@@ -191,12 +196,8 @@ func (s *redisStorage) instanceStateKey(instanceID string) string {
 	return "glowflow:state:instance:" + instanceID
 }
 
-func (s *redisStorage) nodeStateKey(instanceID string, nodeID string) string {
-	return "glowflow:state:node:" + s.nodeStateID(instanceID, nodeID)
-}
-
-func (s *redisStorage) nodeStateID(instanceID string, nodeID string) string {
-	return instanceID + "/" + nodeID
+func (s *redisStorage) nodeStatesKey(instanceID string) string {
+	return "glowflow:state:nodes:" + instanceID
 }
 
 func (s *redisStorage) instanceStatusSet(statuses []glowflow.InstanceStatus) map[glowflow.InstanceStatus]bool {

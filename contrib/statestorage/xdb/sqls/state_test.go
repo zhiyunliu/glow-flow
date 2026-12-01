@@ -56,29 +56,22 @@ func TestStateSQLTemplatesResolveRequiredParameters(t *testing.T) {
 			name:     "DeleteInstanceState",
 			query:    DeleteInstanceState,
 			input:    map[string]any{"instance_id": "i1"},
-			wantArgs: 1,
-			required: []string{"delete from dbo.flow_instance_state", "instance_id = ?"},
+			wantArgs: 2,
+			required: []string{"delete from dbo.flow_node_state where instance_id = ?", "delete from dbo.flow_instance_state where instance_id = ?"},
 		},
 		{
 			name:     "SaveNodeState",
 			query:    SaveNodeState,
-			input:    map[string]any{"instance_id": "i1", "node_id": "n1", "chain_id": "c1", "version": "v1", "status": "running", "attempts": 1, "state_data": "{}"},
-			wantArgs: 14,
-			required: []string{"merge dbo.flow_node_state with (holdlock)", "target.node_id = source.node_id"},
+			input:    map[string]any{"instance_id": "i1", "seq": 1, "node_id": "n1", "chain_id": "c1", "version": "v1", "status": "running", "attempts": 1, "state_data": "{}"},
+			wantArgs: 16,
+			required: []string{"merge dbo.flow_node_state with (holdlock)", "target.seq = source.seq", "node_id = ?"},
 		},
 		{
 			name:     "GetNodeState",
 			query:    GetNodeState,
-			input:    map[string]any{"instance_id": "i1", "node_id": "n1"},
+			input:    map[string]any{"instance_id": "i1", "seq": 1},
 			wantArgs: 2,
-			required: []string{"from dbo.flow_node_state", "state.instance_id = ?", "state.node_id = ?"},
-		},
-		{
-			name:     "DeleteNodeState",
-			query:    DeleteNodeState,
-			input:    map[string]any{"instance_id": "i1", "node_id": "n1"},
-			wantArgs: 2,
-			required: []string{"delete from dbo.flow_node_state", "node_id = ?"},
+			required: []string{"from dbo.flow_node_state", "state.instance_id = ?", "state.seq = ?"},
 		},
 	}
 
@@ -160,7 +153,7 @@ func TestListNodeStatesWithLimitAppliesAllConditions(t *testing.T) {
 		"and state.chain_id=?",
 		"and state.node_id like '%'+?+'%'",
 		"and state.status in ('completed')",
-		"order by state.instance_id, state.node_id offset ? rows fetch next ? rows only",
+		"order by state.instance_id, state.seq offset ? rows fetch next ? rows only",
 	} {
 		if !strings.Contains(lower, required) {
 			t.Fatalf("sql missing %q:\n%s", required, sql)

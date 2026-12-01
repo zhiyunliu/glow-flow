@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -111,6 +112,7 @@ func TestMemoryStorageNodeStateContract(t *testing.T) {
 			ChainID:    "flow-a",
 			Version:    "v1",
 			NodeID:     "node-c",
+			Seq:        3,
 			Status:     glowflow.NodeStatusSkipped,
 			Attempts:   0,
 			Metadata:   map[string]any{"reason": "branch"},
@@ -120,6 +122,7 @@ func TestMemoryStorageNodeStateContract(t *testing.T) {
 			ChainID:    "flow-a",
 			Version:    "v1",
 			NodeID:     "node-a",
+			Seq:        1,
 			Status:     glowflow.NodeStatusRunning,
 			Attempts:   1,
 			Input:      map[string]any{"payload": "in"},
@@ -132,7 +135,13 @@ func TestMemoryStorageNodeStateContract(t *testing.T) {
 			ChainID:    "flow-a",
 			Version:    "v2",
 			NodeID:     "node-b",
+			Seq:        2,
+			ParentSeq:  1,
+			CallIndex:  2,
+			FromSeqs:   []int64{1},
 			Status:     glowflow.NodeStatusCompleted,
+			Relations:  []string{"success"},
+			End:        true,
 			Attempts:   2,
 			StartedAt:  &startedAt,
 			FinishedAt: &finishedAt,
@@ -142,6 +151,7 @@ func TestMemoryStorageNodeStateContract(t *testing.T) {
 			ChainID:    "flow-b",
 			Version:    "v1",
 			NodeID:     "node-a",
+			Seq:        1,
 			Status:     glowflow.NodeStatusFailed,
 			Attempts:   3,
 			Error:      "boom",
@@ -150,16 +160,18 @@ func TestMemoryStorageNodeStateContract(t *testing.T) {
 
 	for _, state := range states {
 		if err := storage.SaveNodeState(ctx, state); err != nil {
-			t.Fatalf("save node state %q/%q: %v", state.InstanceID, state.NodeID, err)
+			t.Fatalf("save node state %q/%d: %v", state.InstanceID, state.Seq, err)
 		}
 	}
 
-	got, err := storage.GetNodeState(ctx, "inst-001", "node-a")
-	if err != nil {
-		t.Fatalf("get node state: %v", err)
-	}
-	if !reflect.DeepEqual(got, states[1]) {
-		t.Fatalf("node state = %#v, want %#v", got, states[1])
+	for _, want := range states[1:3] {
+		got, err := storage.GetNodeState(ctx, want.InstanceID, want.Seq)
+		if err != nil {
+			t.Fatalf("get node state %d: %v", want.Seq, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("node state = %#v, want %#v", got, want)
+		}
 	}
 
 	list, err := storage.ListNodeStates(ctx, glowflow.NodeStateFilter{
@@ -173,18 +185,81 @@ func TestMemoryStorageNodeStateContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list node states: %v", err)
 	}
-	if gotIDs := nodeStateIDs(list); !reflect.DeepEqual(gotIDs, []string{"inst-001/node-b", "inst-001/node-c"}) {
-		t.Fatalf("node list IDs = %#v, want deterministic offset order", gotIDs)
+	if gotIDs := nodeStateIDs(list); !reflect.DeepEqual(gotIDs, []string{"inst-001/2", "inst-001/3"}) {
+		t.Fatalf("node list IDs = %#v, want ordered by seq", gotIDs)
 	}
 
-	if err := storage.DeleteNodeState(ctx, "inst-001", "node-a"); err != nil {
-		t.Fatalf("delete node state: %v", err)
+	// 同一 (实例, 序号) 再次保存覆盖原记录
+	updated := states[1]
+	updated.Status = glowflow.NodeStatusCompleted
+	updated.FinishedAt = &finishedAt
+	if err := storage.SaveNodeState(ctx, updated); err != nil {
+		t.Fatalf("update node state: %v", err)
 	}
-	if _, err := storage.GetNodeState(ctx, "inst-001", "node-a"); !errors.Is(err, glowflow.ErrStateNotFound) {
+	if got, _ := storage.GetNodeState(ctx, "inst-001", 1); !reflect.DeepEqual(got, updated) {
+		t.Fatalf("updated node state = %#v, want %#v", got, updated)
+	}
+
+	// 删除实例同时删除其节点执行记录
+	if err := storage.DeleteInstanceState(ctx, "inst-001"); err != nil {
+		t.Fatalf("delete instance state: %v", err)
+	}
+	if _, err := storage.GetNodeState(ctx, "inst-001", 1); !errors.Is(err, glowflow.ErrStateNotFound) {
 		t.Fatalf("deleted node state error = %v, want ErrStateNotFound", err)
 	}
-	if _, err := storage.GetNodeState(ctx, "inst-missing", "node-missing"); !errors.Is(err, glowflow.ErrStateNotFound) {
+	all, err := storage.ListNodeStates(ctx, glowflow.NodeStateFilter{})
+	if err != nil {
+		t.Fatalf("list all node states: %v", err)
+	}
+	if gotIDs := nodeStateIDs(all); !reflect.DeepEqual(gotIDs, []string{"inst-002/1"}) {
+		t.Fatalf("node IDs after delete = %#v", gotIDs)
+	}
+	if _, err := storage.GetNodeState(ctx, "inst-missing", 1); !errors.Is(err, glowflow.ErrStateNotFound) {
 		t.Fatalf("missing node state error = %v, want ErrStateNotFound", err)
+	}
+}
+
+func TestMemoryStorageEvictsEarliestFinishedInstances(t *testing.T) {
+	ctx := context.Background()
+	storage := NewStateStorage(WithMaxInstances(2))
+	save := func(id string, status glowflow.InstanceStatus) {
+		t.Helper()
+		if err := storage.SaveInstanceState(ctx, glowflow.InstanceState{InstanceID: id, Status: status}); err != nil {
+			t.Fatalf("save instance %s: %v", id, err)
+		}
+		if err := storage.SaveNodeState(ctx, glowflow.NodeState{InstanceID: id, NodeID: "n", Seq: 1}); err != nil {
+			t.Fatalf("save node of %s: %v", id, err)
+		}
+	}
+	ids := func() []string {
+		t.Helper()
+		list, err := storage.ListInstanceStates(ctx, glowflow.InstanceStateFilter{})
+		if err != nil {
+			t.Fatalf("list instances: %v", err)
+		}
+		return instanceStateIDs(list)
+	}
+
+	save("i1", glowflow.InstanceStatusRunning)
+	save("i2", glowflow.InstanceStatusCompleted)
+	save("i3", glowflow.InstanceStatusFailed)
+	if got := ids(); !reflect.DeepEqual(got, []string{"i1", "i3"}) {
+		t.Fatalf("instances = %#v, want earliest finished i2 evicted", got)
+	}
+	if _, err := storage.GetNodeState(ctx, "i2", 1); !errors.Is(err, glowflow.ErrStateNotFound) {
+		t.Fatalf("node state of evicted instance error = %v, want ErrStateNotFound", err)
+	}
+
+	// 未结束的实例不淘汰，允许超出上限
+	save("i4", glowflow.InstanceStatusRunning)
+	save("i5", glowflow.InstanceStatusRunning)
+	if got := ids(); !reflect.DeepEqual(got, []string{"i1", "i4", "i5"}) {
+		t.Fatalf("instances = %#v, want running instances kept", got)
+	}
+
+	save("i1", glowflow.InstanceStatusCompleted)
+	if got := ids(); !reflect.DeepEqual(got, []string{"i4", "i5"}) {
+		t.Fatalf("instances = %#v, want i1 evicted after finished", got)
 	}
 }
 
@@ -242,6 +317,7 @@ func TestMemoryStorageStateCopies(t *testing.T) {
 		InstanceID: "inst-copy",
 		ChainID:    "flow-copy",
 		NodeID:     "node-copy",
+		Seq:        1,
 		Status:     glowflow.NodeStatusRunning,
 		Input:      map[string]any{"payload": "in"},
 		Output:     map[string]any{"payload": "out"},
@@ -263,7 +339,7 @@ func TestMemoryStorageStateCopies(t *testing.T) {
 	nodeState.Metadata["items"].([]any)[0] = "changed"
 	*nodeState.StartedAt = nodeState.StartedAt.Add(time.Hour)
 
-	gotNode, err := storage.GetNodeState(ctx, "inst-copy", "node-copy")
+	gotNode, err := storage.GetNodeState(ctx, "inst-copy", 1)
 	if err != nil {
 		t.Fatalf("get node state: %v", err)
 	}
@@ -277,7 +353,7 @@ func TestMemoryStorageStateCopies(t *testing.T) {
 	gotNode.Metadata["nested"].(map[string]any)["value"] = "changed-again"
 	gotNode.Metadata["items"].([]any)[0] = "changed-again"
 	*gotNode.StartedAt = gotNode.StartedAt.Add(time.Hour)
-	againNode, err := storage.GetNodeState(ctx, "inst-copy", "node-copy")
+	againNode, err := storage.GetNodeState(ctx, "inst-copy", 1)
 	if err != nil {
 		t.Fatalf("get node state again: %v", err)
 	}
@@ -297,7 +373,7 @@ func instanceStateIDs(states []glowflow.InstanceState) []string {
 func nodeStateIDs(states []glowflow.NodeState) []string {
 	ids := make([]string, 0, len(states))
 	for _, state := range states {
-		ids = append(ids, state.InstanceID+"/"+state.NodeID)
+		ids = append(ids, fmt.Sprintf("%s/%d", state.InstanceID, state.Seq))
 	}
 	return ids
 }
