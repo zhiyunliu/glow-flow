@@ -1,0 +1,102 @@
+{
+  "id": "schedule_task_stream",
+  "version": "1.0.0",
+  "metadata": {
+    "id": "schedule_task_stream",
+    "name": "调度任务流式处理测试",
+    "status": 1
+  },
+  "endpoints": [],
+  "nodes": [
+    {
+      "id": "read_tasks",
+      "type": "xdb",
+      "name": "流式读取最新十条任务",
+      "extparams": {
+        "dbconn": "example",
+        "execmethod": "queryas",
+        "execsql": "SELECT TOP (10) * FROM dbo.plat_schedule_task ORDER BY id DESC",
+        "stream": true
+      }
+    },
+    {
+      "id": "task_json",
+      "type": "template",
+      "name": "逐条生成 JSON 请求体",
+      "extparams": {
+        "template": "{\"order_no\":\"TASK-{{ .msg.id }}\",\"user_id\":\"U1001\",\"amount\":0,\"boxes\":[],\"task\":{{ json .msg }}}"
+      }
+    },
+    {
+      "id": "http_mock",
+      "type": "httpcall",
+      "name": "请求 HTTP mock",
+      "extparams": {
+        "service": "http://127.0.0.1:18081/api/sms/send",
+        "method": "POST",
+        "headers": { "Content-Type": "application/json" },
+        "timeout": "3s"
+      }
+    },
+    {
+      "id": "publish_result",
+      "type": "mqp",
+      "name": "HTTP 成功发送测试消息",
+      "extparams": {
+        "queuename": "default",
+        "queuekey": "glowflow.example.schedule_task.processed",
+        "timeout": "3s"
+      }
+    },
+    {
+      "id": "rpc_fallback",
+      "type": "rpccall",
+      "name": "HTTP 失败请求 RPC mock",
+      "extparams": {
+        "service": "grpc://127.0.0.1:18082/risk/evaluate",
+        "timeout": "3s"
+      }
+    },
+    {
+      "id": "join_results",
+      "type": "join",
+      "name": "汇聚 MQ 与 RPC 分支结果",
+      "extparams": {
+        "mergetomap": false,
+        "timeout": "30s"
+      }
+    },
+    {
+      "id": "write_file",
+      "type": "command",
+      "name": "本地命令写入 JSON 文件",
+      "extparams": {
+        "command": "powershell.exe",
+        "args": [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$ErrorActionPreference = 'Stop'; $utf8 = New-Object System.Text.UTF8Encoding($false); [Console]::InputEncoding = $utf8; [Console]::OutputEncoding = $utf8; $payload = [Console]::In.ReadToEnd(); $null = ConvertFrom-Json -InputObject $payload; $dir = Join-Path (Get-Location).Path 'log'; [System.IO.Directory]::CreateDirectory($dir) | Out-Null; $file = Join-Path $dir ('schedule-task-' + [guid]::NewGuid().ToString('N') + '.json'); [System.IO.File]::WriteAllText($file, $payload, $utf8); @{ file = $file } | ConvertTo-Json -Compress"
+        ],
+        "stdin": true,
+        "timeout": "10s"
+      }
+    },
+    {
+      "id": "collect_result",
+      "type": "custom",
+      "name": "返回结果文件路径",
+      "extparams": { "nodetype": "example.collect" }
+    }
+  ],
+  "connections": [
+    { "from_id": "read_tasks", "to_id": "task_json", "type": "success" },
+    { "from_id": "task_json", "to_id": "http_mock", "type": "success" },
+    { "from_id": "http_mock", "to_id": "publish_result", "type": "success" },
+    { "from_id": "http_mock", "to_id": "rpc_fallback", "type": "failure" },
+    { "from_id": "publish_result", "to_id": "join_results", "type": "success" },
+    { "from_id": "rpc_fallback", "to_id": "join_results", "type": "success" },
+    { "from_id": "join_results", "to_id": "write_file", "type": "success" },
+    { "from_id": "write_file", "to_id": "collect_result", "type": "success" }
+  ]
+}

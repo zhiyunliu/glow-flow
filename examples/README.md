@@ -113,6 +113,18 @@ curl -X POST http://127.0.0.1:18080/flow/run -H "Content-Type: application/json"
 
 单次写入约 6.5 ms，其中约 4 ms 是该环境下 SQL Server 提交事务刷日志的耗时(开启 `DELAYED_DURABILITY` 后单次写入约 2.6 ms)。生产环境的耗时取决于数据库；执行频繁或循环次数多的流程可将记录级别设为 `instance` 或 `none`。
 
+## 调度任务流式测试配置
+
+`flowapp/glowflow/schedule_task_stream.json` 定义流程 `schedule_task_stream`：
+流式读取任务 → 模板生成 JSON → HTTP mock → 成功发送 MQ / 失败调用 RPC → join 汇聚 → 本地命令写文件。
+
+- 执行前确认 `read_tasks.extparams.dbconn` 指向包含 `dbo.plat_schedule_task` 的数据库；当前暂用 `example`，不会自动创建表或测试数据。查询按 `id DESC` 取前 10 条，使用 `queryas` 和 `stream: true`。
+- 模板保留完整记录到 `task` 字段，并补充现有 mock 所需的 `order_no`、`user_id`、`amount`、`boxes`。模板输出为 JSON 字符串，直接作为 HTTP POST 请求体。
+- HTTP 默认调用本地 `/api/sms/send`；HTTP 成功后将响应发送到独立队列 `glowflow.example.schedule_task.processed`，不触发订单履约。需要演示失败分支时，可将 HTTP 地址改为本地 mock 的不存在路径；RPC 使用 `/risk/evaluate`。
+- join 输出来源节点及响应数据的数组，不等待未命中的条件分支。MQ 或 RPC 自身失败时不走成功落盘路径，需查看执行错误和轨迹。
+- 写文件命令适用于 Windows，通过标准输入接收 JSON，不将记录拼接成命令。每次汇聚写入工作目录下 `log/schedule-task-<随机ID>.json`（UTF-8），结果返回文件路径；不覆盖历史文件，也不保证十条记录合并到同一个文件。
+- 本次仅提供配置，不自动执行。确认数据源后重新加载流程，再调用 `/flow/run`，请求体为 `{"chain":"schedule_task_stream","data":{}}`。
+
 ## 模拟数据
 
 | 数据 | 效果 |
